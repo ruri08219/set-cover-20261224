@@ -1,164 +1,233 @@
+#!/usr/bin/env python3
+"""Exact minimum set cover solver.
+
+Input:  T test cases; each case is 'U M' followed by M subsets, each given
+        as 'k' followed by k element indices in [0, U-1].
+Output: one integer per line -- the size of a minimum subfamily covering
+        {0..U-1}, or -1 when no cover exists.
+
+Method: bitmask integers, dominated-set removal, a single greedy pass for
+an upper bound, then iterative-deepening decision DFS from a lower bound
+(ceil + packing) up to UB-1, branching on the uncovered element contained
+in the fewest sets (MRV), with memoised failures.
+"""
+
 import os
 import sys
 
 sys.setrecursionlimit(10000)
 
 
-def solve_one(universe, masks):
-    full = (1 << universe) - 1
+def solve_case(u, masks):
+    """Return the exact minimum cover size for universe size u, or -1."""
+    if u == 0:
+        return 0
+    full = (1 << u) - 1
+
     union = 0
-    for mask in masks:
-        union |= mask
+    uniq = set()
+    for m in masks:
+        m &= full
+        if m:
+            uniq.add(m)
+            union |= m
     if union != full:
         return -1
 
-    # Drop empty and duplicate subsets, then any subset contained in another:
-    # a contained subset can always be swapped for the larger one.
-    unique = sorted({m for m in masks if m}, key=lambda m: -m.bit_count())
+    # Keep only maximal sets: a set contained in another can always be
+    # swapped for its superset without hurting a cover.
+    ordered = sorted(uniq, key=int.bit_count, reverse=True)
     kept = []
-    for mask in unique:
-        if not any(mask & ~other == 0 for other in kept):
-            kept.append(mask)
+    for m in ordered:
+        dominated = False
+        for big in kept:
+            if m & ~big == 0:
+                dominated = True
+                break
+        if not dominated:
+            kept.append(m)
     masks = kept
+    max_size = masks[0].bit_count()
 
-    max_size = max(mask.bit_count() for mask in masks)
-    elem_sets = [[] for _ in range(universe)]
-    for index, mask in enumerate(masks):
-        rest = mask
+    # Sets containing each element, and each element's conflict set:
+    # every element sharing some set with it.  A packing picks uncovered
+    # elements pairwise outside each other's conflict sets, so no single
+    # set covers two of them -- its size lower-bounds the sets still needed.
+    elem_masks = [[] for _ in range(u)]
+    conflict = [0] * u
+    for m in masks:
+        rest = m
         while rest:
-            bit = rest & -rest
-            elem_sets[bit.bit_length() - 1].append(index)
-            rest ^= bit
+            lsb = rest & -rest
+            e = lsb.bit_length() - 1
+            elem_masks[e].append(m)
+            conflict[e] |= m
+            rest ^= lsb
 
-    # conflict[e] = every element sharing some subset with e. A greedy set of
-    # uncovered elements pairwise sharing no subset needs one subset each,
-    # which gives a packing lower bound.
-    conflict = []
-    for e in range(universe):
-        covered = 0
-        for index in elem_sets[e]:
-            covered |= masks[index]
-        conflict.append(covered)
-
-    def packing(uncovered):
-        count = 0
+    def packing_bound(uncovered, limit=None):
+        cnt = 0
         rest = uncovered
         while rest:
-            bit = rest & -rest
-            count += 1
-            rest &= ~conflict[bit.bit_length() - 1]
-        return count
+            lsb = rest & -rest
+            e = lsb.bit_length() - 1
+            cnt += 1
+            if limit is not None and cnt > limit:
+                return cnt
+            rest &= ~conflict[e]
+        return cnt
 
-    # Greedy cover as the upper bound.
+    # Single greedy pass (max gain first) for the upper bound.
     uncovered = full
-    upper = 0
+    ub = 0
     while uncovered:
         best = 0
-        best_gain = -1
-        ceiling = min(max_size, uncovered.bit_count())
-        for mask in masks:
-            gain = (mask & uncovered).bit_count()
+        best_gain = 0
+        for m in masks:
+            gain = (m & uncovered).bit_count()
             if gain > best_gain:
                 best_gain = gain
-                best = mask
-                if gain == ceiling:
-                    break
+                best = m
         uncovered &= ~best
-        upper += 1
+        ub += 1
 
-    lower = max((universe + max_size - 1) // max_size, packing(full))
-    if lower >= upper:
-        return upper
+    lb = max((u + max_size - 1) // max_size, packing_bound(full))
+    if lb >= ub:
+        return ub
 
-    failed = {}
-    failed_get = failed.get
+    failed = {}  # uncovered mask -> largest remaining budget that failed
 
-    def search(uncovered, remaining):
+    def search(uncovered, rem, elem_masks=elem_masks, conflict=conflict,
+               failed=failed, masks=masks, max_size=max_size):
         if not uncovered:
             return True
-        if (uncovered.bit_count() + max_size - 1) // max_size > remaining:
+        if rem == 0:
             return False
-        if packing(uncovered) > remaining:
+        if rem == 1:
+            for m in masks:
+                if m & uncovered == uncovered:
+                    return True
+            if failed.get(uncovered, -1) < 1:
+                failed[uncovered] = 1
             return False
-        seen = failed_get(uncovered)
-        if seen is not None and seen >= remaining:
+        prev = failed.get(uncovered, -1)
+        if rem <= prev:
             return False
-        # Branch on the uncovered element contained in the fewest subsets.
-        branch_elem = -1
-        branch_count = 999
+        pop = uncovered.bit_count()
+        if (pop + max_size - 1) // max_size > rem:
+            if rem > prev:
+                failed[uncovered] = rem
+            return False
+        # Packing bound, inlined: first uncovered bit, drop its conflict
+        # set, repeat; stop as soon as the count exceeds the budget.
+        cnt = 0
         rest = uncovered
         while rest:
-            bit = rest & -rest
-            elem = bit.bit_length() - 1
-            rest ^= bit
-            count = len(elem_sets[elem])
-            if count < branch_count:
-                branch_count = count
-                branch_elem = elem
-                if count <= 2:
+            lsb = rest & -rest
+            cnt += 1
+            if cnt > rem:
+                if rem > prev:
+                    failed[uncovered] = rem
+                return False
+            rest &= ~conflict[lsb.bit_length() - 1]
+
+        # Branch on the uncovered element in the fewest sets (MRV).
+        best_elem = -1
+        best_count = None
+        rest = uncovered
+        while rest:
+            lsb = rest & -rest
+            e = lsb.bit_length() - 1
+            c = len(elem_masks[e])
+            if best_count is None or c < best_count:
+                best_count = c
+                best_elem = e
+                if c <= 2:
                     break
-        candidates = elem_sets[branch_elem]
-        if len(candidates) > 1:
-            # Gain of each candidate computed once, largest first: a cover
-            # found early prunes the rest of this node.
-            scored = [(-(masks[i] & uncovered).bit_count(), i) for i in candidates]
-            scored.sort()
-            candidates = [i for _, i in scored]
-        for index in candidates:
-            if search(uncovered & ~masks[index], remaining - 1):
+            rest ^= lsb
+
+        candidates = sorted(
+            ((m & uncovered).bit_count(), m)
+            for m in elem_masks[best_elem]
+        )[::-1]
+        # Each later set covers at most max_size new elements, so this
+        # pick must cover at least `required` of them.
+        required = pop - max_size * (rem - 1)
+        tried_parts = []
+        for gain, m in candidates:
+            if gain < required:
+                break
+            part = m & uncovered
+            # Skip a candidate whose newly covered part is contained in
+            # an already-tried candidate's: its subtree cannot do better.
+            skip = False
+            for p in tried_parts:
+                if part & ~p == 0:
+                    skip = True
+                    break
+            if skip:
+                continue
+            tried_parts.append(part)
+            if search(uncovered & ~m, rem - 1):
                 return True
-        if seen is None or remaining > seen:
-            failed[uncovered] = remaining
+        if rem > failed.get(uncovered, -1):
+            failed[uncovered] = rem
         return False
 
-    for limit in range(lower, upper):
-        if search(full, limit):
-            return limit
-    return upper
+    for k in range(lb, ub):
+        if search(full, k):
+            return k
+    return ub
 
 
-def solve_batch(data):
-    numbers = list(map(int, data.split()))
-    if not numbers:
+def solve_text(data):
+    nums = list(map(int, data.split()))
+    if not nums:
         return ""
     pos = 0
-    total = numbers[pos]
+    t = nums[pos]
     pos += 1
-    answers = []
-    for _ in range(total):
-        universe = numbers[pos]
-        subset_count = numbers[pos + 1]
+    out_lines = []
+    for _ in range(t):
+        if pos + 1 >= len(nums):
+            break
+        u = nums[pos]
+        m = nums[pos + 1]
         pos += 2
         masks = []
-        for _ in range(subset_count):
-            size = numbers[pos]
+        for _ in range(m):
+            if pos >= len(nums):
+                break
+            k = nums[pos]
             pos += 1
             mask = 0
-            for elem in numbers[pos:pos + size]:
-                mask |= 1 << elem
-            pos += size
+            for _ in range(k):
+                if pos >= len(nums):
+                    break
+                mask |= 1 << nums[pos]
+                pos += 1
             masks.append(mask)
-        answers.append(str(solve_one(universe, masks)))
-    return "\n".join(answers) + "\n"
+        out_lines.append(str(solve_case(u, masks)))
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
 
 
 def main():
-    input_dir = "/input"
-    names = []
-    if os.path.isdir(input_dir):
-        names = [n for n in os.listdir(input_dir) if n.endswith(".in")]
+    in_dir = "/input"
+    try:
+        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    except OSError:
+        names = []
     if names:
         name = names[0]
-        with open(os.path.join(input_dir, name), "rb") as handle:
-            data = handle.read()
-        result = solve_batch(data)
+        with open(os.path.join(in_dir, name), "rb") as fh:
+            data = fh.read()
+        result = solve_text(data.decode())
         os.makedirs("/output", exist_ok=True)
         out_name = name[:-3] + ".out"
-        with open(os.path.join("/output", out_name), "w") as handle:
-            handle.write(result)
+        with open(os.path.join("/output", out_name), "w") as fh:
+            fh.write(result)
     else:
         data = sys.stdin.buffer.read()
-        sys.stdout.write(solve_batch(data))
+        sys.stdout.write(solve_text(data.decode()))
 
 
 if __name__ == "__main__":

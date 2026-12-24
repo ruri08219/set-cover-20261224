@@ -53,7 +53,16 @@ def solve_one(universe, masks):
     uncovered = full
     upper = 0
     while uncovered:
-        best = max(masks, key=lambda m: (m & uncovered).bit_count())
+        best = 0
+        best_gain = -1
+        ceiling = min(max_size, uncovered.bit_count())
+        for mask in masks:
+            gain = (mask & uncovered).bit_count()
+            if gain > best_gain:
+                best_gain = gain
+                best = mask
+                if gain == ceiling:
+                    break
         uncovered &= ~best
         upper += 1
 
@@ -90,9 +99,11 @@ def solve_one(universe, masks):
                     break
         candidates = elem_sets[branch_elem]
         if len(candidates) > 1:
-            candidates = sorted(
-                candidates, key=lambda i: -(masks[i] & uncovered).bit_count()
-            )
+            # Gain of each candidate computed once, largest first: a cover
+            # found early prunes the rest of this node.
+            scored = [(-(masks[i] & uncovered).bit_count(), i) for i in candidates]
+            scored.sort()
+            candidates = [i for _, i in scored]
         for index in candidates:
             if search(uncovered & ~masks[index], remaining - 1):
                 return True
